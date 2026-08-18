@@ -6,14 +6,23 @@
 
 ```
 [设备A] ←——WiFi——→ [GD32VW553 SoftAP] ←——WiFi——→ [设备B]
-         (192.168.237.3)                    (192.168.237.2)
+         (192.168.4.2)                    (192.168.4.3)
 ```
 
-- SoftAP 创建 WPA2 加密热点（默认 SSID: `GD32VW553-LAN`）
-- `macif_vif_ap_isolation_set(vif_idx, false)` 关闭客户端隔离，MAC 帧在客户端间直接转发
-- 内置 DHCP 服务器分配 IP（192.168.237.2 ~ .5）
-- 内置 DNS 服务器（捕获门户 + 游戏域名解析）
-- lwIP httpd 提供状态页面
+核心思想：WiFi AP 默认隔离各客户端的单播帧。关闭隔离后，客户端之间的以太网帧在 MAC 层直接转发，等价于一个**无线交换机**。MCU CPU 不参与数据转发，零延迟、零开销。
+
+```
+A 发送 TCP 包给 B:
+  A → [IP包] → [以太网帧 dst=B的MAC] → WiFi → AP MAC层
+  AP 查转发表 → B的MAC → WiFi → B 收到
+  全程 MCU CPU 不参与，硬件自动完成
+```
+
+关键代码只有一行：
+```c
+// 关闭客户端隔离，启用 MAC 层桥接
+macif_vif_ap_isolation_set(vif_idx, false);
+```
 
 ## 硬件
 
@@ -30,7 +39,7 @@
 
 ### 步骤
 
-1. 将本仓库文件覆盖到 SDK 目录：
+1. 将 `MSDK/` 目录下的文件覆盖到 SDK：
    ```
    GameLink-AP/MSDK/lan_relay_app/  →  SDK/MSDK/lan_relay_app/
    GameLink-AP/MSDK/lwip/           →  SDK/MSDK/lwip/（覆盖同名文件）
@@ -43,7 +52,7 @@
    make -j
    ```
 
-3. 生成的固件位于 `SDK/scripts/images/image-ota.bin`
+3. 生成固件位于 `SDK/scripts/images/image-ota.bin`
 
 ### 烧录
 
@@ -56,20 +65,20 @@ python dma_send.py --mcu GD32VW553 --upgrade --file image-ota.bin --port COM3
 ## 使用
 
 1. 上电后自动启动 WiFi 热点
-2. 设备连接热点 `GD32VW553-LAN`，密码 `12345678`
-3. 浏览器访问 `192.168.237.1` 查看状态页
+2. 设备连接热点 `GameLink-AP`，密码 `12345678`
+3. 浏览器访问 `192.168.4.1` 查看状态页
 4. 在游戏中使用 Direct Connect 输入对方 IP 和端口即可联机
 
 ### CLI 命令
 
-串口115200波特率，支持以下命令：
+串口115200波特率：
 
 | 命令 | 说明 |
 |------|------|
 | `help` | 显示帮助 |
 | `version` | 显示版本 |
-| `status` | 显示连接状态 |
-| `ap` | 显示AP信息 |
+| `status` | 显示已连接设备 |
+| `ap` | 重启 AP |
 | `reset` | 重启设备 |
 | `upgrade` | 进入升级模式 |
 
@@ -85,11 +94,56 @@ python dma_send.py --mcu GD32VW553 --upgrade --file image-ota.bin --port COM3
 
 DHCP 池范围在 `wifi_dhcp_config()` 中配置（默认 .2 ~ .5，支持3个客户端）。
 
+## 项目结构
+
+```
+GameLink-AP/
+├── README.md
+├── MSDK/                              ← GD32VW553 平台代码
+│   ├── lan_relay_app/
+│   │   ├── CMakeLists.txt             ← 构建配置
+│   │   ├── main.c                     ← 主程序（AP+DHCP+DNS+CLI）
+│   │   └── httpd_post_stub.c          ← httpd POST stub
+│   └── lwip/lwip-2.2.0/port/
+│       ├── httpd_resource.c           ← lwIP fsdata 网页资源
+│       ├── lwipopts.h                 ← lwIP 配置（TCP 缓冲区调优）
+│       └── dnsd.c                     ← DNS 捕获服务器
+├── portable/                          ← 可移植代码（ESP32/STM32等）
+│   ├── src/
+│   │   ├── platform_hal.h             ← 平台抽象层接口（需实现）
+│   │   ├── gamelink_app.c             ← 主应用逻辑（直接复用）
+│   │   ├── gamelink_app.h             ← 公共 API
+│   │   ├── gamelink_config.h          ← 配置文件
+│   │   ├── dnsd.c / dnsd.h            ← DNS 服务器（基于 lwIP）
+│   └── web/
+│       └── portal.html                ← 状态页 HTML 源码
+└── docs/
+    ├── ARCHITECTURE.md                ← 架构原理详解
+    └── PORTING.md                     ← 移植指南（含 ESP32 示例）
+```
+
+## 移植到其他平台
+
+GameLink 的核心逻辑与平台无关。移植到 ESP32、STM32 等 MCU 只需实现 `platform_hal.h` 中的 9 个函数：
+
+```c
+int  hal_wifi_ap_start(ssid, password, channel);    // 启动 SoftAP
+void hal_wifi_ap_disable_isolation();                // 关闭客户端隔离
+int  hal_dhcp_get_client_count();                    // 获取客户端数
+int  hal_dhcp_get_client(idx, ip, mac, hostname);    // 获取客户端信息
+uint32_t hal_get_tick_ms();                          // 系统时钟
+void hal_sleep_ms(ms);                               // 延时
+void hal_reset();                                    // 复位
+void hal_console_puts(str);                          // 串口输出
+```
+
+详见 [docs/PORTING.md](docs/PORTING.md)，内含完整的 ESP32 (ESP-IDF) 移植代码。
+
 ## 限制
 
 - 最多支持 **3 个无线客户端**（CFG_STA_NUM=3）
 - 无互联网接入，纯局域网
-- 不支持组播转发（仅 MAC 层单播桥接）
+- 不支持跨网段路由（仅二层桥接）
 
 ## 许可
 
